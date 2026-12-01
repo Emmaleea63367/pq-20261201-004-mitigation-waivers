@@ -63,7 +63,7 @@ def exposure(bundle, channel, rule):
         if asset["kind"] == "worksheet" and not rule["allow_workbook"]:
             findings.append(_finding("workbook-exposure", asset["name"], {
                 "sha256": asset["sha256"], "kind": asset["kind"],
-            }, "high", True, False))
+            }, "high", True, rule["allow_exceptions"]))
     if route["remote_fetch"] and not rule["allow_remote"]:
         findings.append(_finding("remote-loading", channel, {"enabled": True}, "high", True, False))
     if route["inline_workbook"] and not rule["allow_workbook"]:

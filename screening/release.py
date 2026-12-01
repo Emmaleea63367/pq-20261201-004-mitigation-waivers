@@ -2,27 +2,48 @@
 
 import json
 
-from . import catalog, detect, package, policy, review
+from . import catalog, detect, measures, package, policy, review
 from .input import digest, encode, fields, file_name, hash_record, hash_text, identifier, integer, need, sequence, text
 
 
 def _decision_state(desk, scan, finding, at):
     finding_id = finding["id"]
     if not finding["blocking"]:
-        return {"finding": finding_id, "state": "notice", "exception": None}
+        return {"finding": finding_id, "state": "notice", "exception": None, "revalidation": None}
     if not finding["waivable"]:
-        return {"finding": finding_id, "state": "must-fix", "exception": None}
+        return {"finding": finding_id, "state": "must-fix", "exception": None, "revalidation": None}
     disposition = desk.row("""
         SELECT d.decision,d.decided_at,m.enabled FROM decisions AS d JOIN members AS m ON m.id=d.actor
         WHERE d.scan=? AND d.finding=?
     """, scan["id"], finding_id)
     if disposition is None or not disposition["enabled"] or disposition["decided_at"] > at:
-        return {"finding": finding_id, "state": "awaits-review", "exception": None}
+        return {"finding": finding_id, "state": "awaits-review", "exception": None, "revalidation": None}
     if disposition["decision"] != "reviewed-risk":
-        return {"finding": finding_id, "state": "must-fix", "exception": None}
-    exception = review.effective_exception(desk, scan, finding_id, at)
-    return {"finding": finding_id, "state": "excepted" if exception else "awaits-exception",
-            "exception": exception}
+        return {"finding": finding_id, "state": "must-fix", "exception": None, "revalidation": None}
+    rows = desk.rows("""
+        SELECT e.*,m.enabled AS approver_enabled FROM exceptions AS e JOIN members AS m ON m.id=e.approved_by
+        WHERE e.scan=? AND e.finding=? ORDER BY e.approved_at DESC,e.id
+    """, scan["id"], finding_id)
+    checks = [measures.revalidate(desk, row, at) for row in rows]
+    effective = next((row for row, check in zip(rows, checks) if check["state"] == "effective"), None)
+    if effective is None:
+        latest = checks[0] if checks else {"state": "no-exception", "reason": None}
+        return {"finding": finding_id, "state": "awaits-exception", "exception": None,
+                "revalidation": latest}
+    exception = {
+        "id": effective["id"],
+        "expires": json.loads(effective["request_body"])["expires"],
+        "approved_by": effective["approved_by"],
+        "delivery": json.loads(effective["delivery_body"]),
+        "surface_digest": effective["surface_digest"],
+    }
+    if not review.covers(scan, exception):
+        # 例外只覆盖申请的受限范围；原风险路径的公开件不能凭一份说明放行。
+        return {"finding": finding_id, "state": "awaits-exception", "exception": None,
+                "revalidation": {"state": "effective-elsewhere", "reason": "scope-mismatch",
+                                 "delivery": exception["delivery"]}}
+    return {"finding": finding_id, "state": "excepted", "exception": exception,
+            "revalidation": next(check for row, check in zip(rows, checks) if row["id"] == effective["id"])}
 
 
 def assess(desk, scan, at):
@@ -50,12 +71,56 @@ def status(desk, actor, at, body):
     return assess(desk, detect.details(desk, actor, body["scan"]), at)
 
 
-def _emission(desk, scan, assessment, at):
+def _scope_exceptions(desk, scan, at):
+    """找出交付范围（版次+渠道）落在本审查上的全部有效受限例外。"""
+    result = []
+    rows = desk.rows("SELECT * FROM exceptions WHERE approved_by IS NOT NULL ORDER BY approved_at DESC,id")
+    for row in rows:
+        check = measures.revalidate(desk, row, at)
+        if check["state"] != "effective":
+            continue
+        exception = {
+            "id": row["id"],
+            "scan": row["scan"],
+            "finding": row["finding"],
+            "expires": json.loads(row["request_body"])["expires"],
+            "delivery": check["delivery"],
+            "measures": check["measures"],
+            "surface_digest": row["surface_digest"],
+        }
+        if review.covers(scan, exception):
+            result.append(exception)
+    return result
+
+
+def _emission(desk, scan, assessment, at, claimed):
     pkg, bundle = package.load(desk, scan["package"], scan["package_revision"])
     source = json.loads(scan["result"])
+    covering = _scope_exceptions(desk, scan, at)
+    if claimed:
+        identifiers = {item["id"] for item in covering}
+        need(set(claimed) == identifiers, "decision",
+            "受限发行必须逐项声明覆盖该交付范围的有效例外，且不得夹带未核准例外")
+    else:
+        need(not covering, "decision", "该交付范围的放行依赖临时例外，发行时必须显式声明受限例外")
+    allowed_names = None
+    for exception in covering:
+        for item in exception["measures"]:
+            if item["kind"] == "restrict-assets":
+                names = set(item["detail"]["allowed_assets"])
+                allowed_names = names if allowed_names is None else allowed_names & names
+    visible = package.visible_assets(bundle, scan["channel"])
+    if allowed_names is not None:
+        visible = [asset for asset in visible if asset["name"] in allowed_names]
+    need(visible, "blocked", "受限范围未保留任何可发行素材")
     output = [
         {"name": asset["name"], "kind": asset["kind"], "sha256": asset["sha256"], "content": asset["content"]}
-        for asset in package.visible_assets(bundle, scan["channel"])
+        for asset in visible
+    ]
+    review_entries = [
+        {"finding": item["finding"], "exception": item["id"], "expires": item["expires"],
+         "delivery": item["delivery"], "surface_digest": item["surface_digest"]}
+        for item in covering
     ]
     return {
         "version": 1,
@@ -68,17 +133,14 @@ def _emission(desk, scan, assessment, at):
         "catalogue_digest": source["catalogue_digest"],
         "scan_digest": hash_record(source),
         "built_at": at,
+        "restricted": bool(covering),
         "files": output,
-        "review": [
-            {"finding": row["finding"], "exception": row["exception"]["id"],
-             "expires": row["exception"]["expires"]}
-            for row in assessment["decisions"] if row["exception"]
-        ],
+        "review": review_entries,
     }
 
 
 def issue(desk, actor, at, body):
-    fields(body, ("id", "scan", "previous"))
+    fields(body, ("id", "scan", "previous"), ("exceptions",))
     id_value = identifier(body["id"], "发布件")
     scan = detect.details(desk, actor, body["scan"])
     pkg, _ = package.load(desk, scan["package"], scan["package_revision"])
@@ -86,6 +148,11 @@ def issue(desk, actor, at, body):
     actor.require_independent(owner["organization"])
     if body["previous"] is not None:
         digest(body["previous"], "上一个发布件摘要")
+    claimed = body.get("exceptions")
+    if claimed is not None:
+        claimed = [identifier(item, "受限例外编号") for item in
+                   sequence(claimed, "受限例外编号", minimum=1, limit=100)]
+        need(len(set(claimed)) == len(claimed), "duplicate", "受限例外编号重复")
     assessment = assess(desk, scan, at)
     need(assessment["eligible"], "blocked", "当前规则下有未收口发现或审查依据失效")
     existing = desk.row("SELECT * FROM releases WHERE id=?", id_value)
@@ -106,15 +173,17 @@ def issue(desk, actor, at, body):
              "conflict", "不能倒退发布包版次或时点")
     if old:
         desk.change("UPDATE releases SET retired_at=?,retired_reason=? WHERE id=?", at, "superseded", old["id"])
-    data = _emission(desk, scan, assessment, at)
+    data = _emission(desk, scan, assessment, at, claimed)
     checksum = hash_record(data)
     need(not desk.scalar("SELECT 1 FROM releases WHERE digest=?", checksum),
          "conflict", "相同发布内容已经登记")
     desk.change("INSERT INTO releases VALUES (?,?,?,?,?,?,?,?,NULL,NULL)", id_value, scan["id"],
                 scan["package"], scan["channel"], encode(data), checksum, actor.id, at)
     desk.event(actor, at, "issue-release", id_value, scan=scan["id"], channel=scan["channel"],
-               digest=checksum, previous=body["previous"])
-    return {"id": id_value, "digest": checksum, "replayed": False}
+               digest=checksum, previous=body["previous"],
+               exceptions=[entry["exception"] for entry in data["review"]])
+    return {"id": id_value, "digest": checksum, "restricted": data["restricted"],
+            "files": [item["name"] for item in data["files"]], "replayed": False}
 
 
 def load(desk, actor, raw):
@@ -143,14 +212,28 @@ def check(desk, actor, at, body):
     scan = detect.details(desk, actor, row["scan"])
     current = assess(desk, scan, at)
     historical = json.loads(row["body"])
-    active_exceptions = {
-        item["exception"]["id"] for item in current["decisions"] if item["exception"] is not None
+    # 以交付范围（版次+渠道）为准持续核验受限例外，不依赖目标审查自身是否还有发现。
+    active_exceptions = {item["id"] for item in _scope_exceptions(desk, scan, at)}
+    historical_ids = {item["exception"] for item in historical["review"]}
+    exception_changed = any(exception_id not in active_exceptions for exception_id in historical_ids)
+    # 为已发受限版本给出阻断来源：哪条例外、因哪项措施前提被破坏而失效。
+    blocks = []
+    for item in historical["review"]:
+        exception_id = item["exception"]
+        if exception_id in active_exceptions:
+            continue
+        ex_row = desk.find("SELECT * FROM exceptions WHERE id=?", (exception_id,), "受限例外")
+        blocks.append({"exception": exception_id, "revalidation": measures.revalidate(desk, ex_row, at)})
+    return {
+        "id": row["id"], "digest": row["digest"], "package": row["package"], "channel": row["channel"],
+        "issued_at": row["issued_at"], "retired_at": row["retired_at"], "retired_reason": row["retired_reason"],
+        "restricted": historical["restricted"],
+        "files": [item["name"] for item in historical["files"]],
+        "exception_changed": exception_changed,
+        "block_sources": blocks,
+        "assessment": current,
+        "active": row["retired_at"] is None and current["eligible"] and not exception_changed,
     }
-    exception_changed = any(item["exception"] not in active_exceptions for item in historical["review"])
-    return {"id": row["id"], "digest": row["digest"], "package": row["package"], "channel": row["channel"],
-            "issued_at": row["issued_at"], "retired_at": row["retired_at"], "retired_reason": row["retired_reason"],
-            "exception_changed": exception_changed, "assessment": current,
-            "active": row["retired_at"] is None and current["eligible"] and not exception_changed}
 
 
 def export(desk, actor, at, body):
@@ -167,8 +250,10 @@ def verify(body, *, expected, channel=None):
     fields(body, ("digest", "release"))
     wanted = digest(expected, "独立获得的发布件摘要")
     data = fields(body["release"], ("version", "desk", "package", "revision", "package_digest", "channel",
-                                  "policy_digest", "catalogue_digest", "scan_digest", "built_at", "files", "review"))
+                                  "policy_digest", "catalogue_digest", "scan_digest", "built_at", "files",
+                                  "review"), ("restricted",))
     need(type(data["version"]) is int and data["version"] == 1, "format", "发布件版本不受支持")
+    need(type(data.get("restricted", False)) is bool, "format", "受限标记应为布尔值")
     for key in ("desk", "package", "channel"):
         identifier(data[key], key)
     for key in ("package_digest", "policy_digest", "catalogue_digest", "scan_digest"):
@@ -188,12 +273,19 @@ def verify(body, *, expected, channel=None):
         need(checksum == digest(asset["sha256"], "对象摘要"), "integrity", "素材内容与对象摘要不符")
     flagged = set()
     for item in sequence(data["review"], "例外索引", limit=20_000):
-        fields(item, ("finding", "exception", "expires"))
+        fields(item, ("finding", "exception", "expires"), ("delivery", "surface_digest"))
         finding = digest(item["finding"], "发现摘要")
         identifier(item["exception"], "例外编号")
         integer(item["expires"], "例外截止", data["built_at"] + 1)
+        if item.get("surface_digest") is not None:
+            digest(item["surface_digest"], "控制面摘要")
+        if "delivery" in item:
+            delivery = fields(item["delivery"], ("revision", "channel"))
+            integer(delivery["revision"], "受限版次", 1)
+            identifier(delivery["channel"], "受限渠道")
         need(finding not in flagged, "duplicate", "发现例外重复")
         flagged.add(finding)
     need(wanted == digest(body["digest"], "发布摘要") == hash_record(data),
          "integrity", "发布件摘要与外部记录不一致")
-    return {"digest": wanted, "files": sorted(names), "channel": data["channel"], "revision": data["revision"]}
+    return {"digest": wanted, "files": sorted(names), "channel": data["channel"],
+            "revision": data["revision"], "restricted": data.get("restricted", False)}

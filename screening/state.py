@@ -57,6 +57,9 @@ CREATE TABLE exceptions (
   id TEXT PRIMARY KEY, scan TEXT NOT NULL, finding TEXT NOT NULL,
   requested_by TEXT NOT NULL REFERENCES members(id), request_body TEXT NOT NULL,
   approved_by TEXT REFERENCES members(id), approved_at INTEGER, revoked_at INTEGER, revoke_reason TEXT,
+  target_scan TEXT REFERENCES scans(id), target_revision INTEGER, target_digest TEXT,
+  delivery_body TEXT, measures_body TEXT, surface_body TEXT, surface_digest TEXT,
+  lapsed_at INTEGER, lapse_reason TEXT,
   FOREIGN KEY(scan,finding) REFERENCES finding_rows(scan,id)
 );
 CREATE TABLE submissions (
@@ -90,7 +93,7 @@ CREATE TABLE journal (
 CREATE INDEX releases_by_package ON releases(channel,package,issued_at);
 CREATE INDEX scans_by_channel ON scans(package, channel, checked_at);
 CREATE INDEX exceptions_by_finding ON exceptions(scan,finding);
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 """
 
 
@@ -121,7 +124,7 @@ class Desk:
         try:
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA journal_mode=WAL")
-            need(self.scalar("PRAGMA user_version") == 1, "format", "审查库版本不受支持")
+            need(self.scalar("PRAGMA user_version") == 2, "format", "审查库版本不受支持")
             self.name = self.scalar("SELECT name FROM desks")
             need(bool(self.name), "storage", "审查库没有初始化")
         except BaseException:
